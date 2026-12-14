@@ -48,7 +48,7 @@ serve(async (req) => {
           "User-Agent": "Arcadia-Reader"
         },
         body: JSON.stringify({
-          ref: "main",
+          ref: "master",
           inputs: { novel_url: novel_url }
         }),
       }
