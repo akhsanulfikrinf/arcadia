@@ -5,6 +5,8 @@ import time
 import queue
 import random
 import threading
+from concurrent.futures import ThreadPoolExecutor, wait
+from urllib.parse import urljoin
 import requests
 from html import unescape as html_unescape
 
@@ -18,6 +20,7 @@ except ImportError:
 
 import psycopg2
 from psycopg2 import pool
+from utils.source_pages import CloudflareChallenge, check_challenge, checked_response, is_sakuranovel, sakuranovel_series
 from utils.storage import SupabaseStorage
 
 # --- curl_cffi setup (fast fallback when no CF challenge) ---
@@ -65,7 +68,7 @@ _antibrow_lock = threading.Lock()  # Thread-safe browser access
 try:
     from antibrow import launch
     ANTIBROW_AVAILABLE = True
-    print("INFO: antibrow loaded successfully. Anti-detect browser available for Cloudflare bypass.")
+    print("INFO: Browser fallback available for rendering pages.")
 except ImportError:
     print("WARNING: antibrow not installed. Run: pip install antibrow")
     print("         Scraper will rely on curl_cffi only (may get blocked by Cloudflare).")
@@ -206,7 +209,7 @@ MAX_CHAPTER_RETRIES = 3  # Retry failed chapters with exponential backoff
 if not DATABASE_URL:
     raise ValueError("DATABASE_URL environment variable is required")
 
-db_pool = psycopg2.pool.SimpleConnectionPool(
+db_pool = psycopg2.pool.ThreadedConnectionPool(
     1, 10,
     dsn=DATABASE_URL
 )
@@ -214,11 +217,10 @@ db_pool = psycopg2.pool.SimpleConnectionPool(
 # Configure Supabase Storage (for storage-first save system)
 storage = SupabaseStorage()
 
-insert_queue = queue.Queue()
 
 # Tracking counters (thread-safe)
 stats_lock = threading.Lock()
-stats = {'scraped': 0, 'storage_saved': 0, 'db_saved': 0, 'failed': 0, 'skipped': 0}
+stats = {'scraped': 0, 'storage_saved': 0, 'db_saved': 0, 'failed': 0}
 
 
 SPAM_PHRASES = [
@@ -295,17 +297,26 @@ def smart_split(blocks):
     return result
 
 
-def extract_blocks_from_html(html_text):
-    """Parse .reading-content from HTML and return structured blocks."""
-    from bs4 import BeautifulSoup
+def extract_blocks_from_html(html_text, sakura_url=None):
+    """Parse the chapter body into ordered text and illustration blocks."""
+    from bs4 import BeautifulSoup, Comment
     soup = BeautifulSoup(html_text, 'html.parser')
-    container = soup.select_one('.reading-content')
+    if sakura_url:
+        container = soup.select_one(".entry-content")
+        if container:
+            for item in container.select("nav, .entry-pagination, .reader-settings, ins, form, button"):
+                item.decompose()
+            for paragraph in container.select("p"):
+                if "baca novel lain di sakuranovel" in paragraph.get_text(" ", strip=True).lower():
+                    paragraph.decompose()
+    else:
+        container = soup.select_one('.reading-content')
     if not container:
         return []
 
     blocks = []
     def walk(node):
-        if not node:
+        if not node or isinstance(node, Comment):
             return
         if getattr(node, 'name', None) in ['script', 'style', 'iframe', 'noscript', 'a']:
             return
@@ -313,7 +324,7 @@ def extract_blocks_from_html(html_text):
         if getattr(node, 'name', None) == 'img':
             src = node.get('data-src') or node.get('data-lazy-src') or node.get('src')
             if src and 'base64' not in src:
-                blocks.append({'type': 'image', 'src': src})
+                blocks.append({'type': 'image', 'src': urljoin(sakura_url, src) if sakura_url else src})
             return
             
         if getattr(node, 'name', None) in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
@@ -326,6 +337,8 @@ def extract_blocks_from_html(html_text):
             imgs = node.find_all('img')
             if imgs:
                 for child in node.children:
+                    if isinstance(child, Comment):
+                        continue
                     if hasattr(child, 'name') and child.name:
                         walk(child)
                     else:
@@ -339,6 +352,8 @@ def extract_blocks_from_html(html_text):
             return
             
         for child in getattr(node, 'children', []):
+            if isinstance(child, Comment):
+                continue
             if hasattr(child, 'name') and child.name:
                 walk(child)
             else:
@@ -352,83 +367,31 @@ def extract_blocks_from_html(html_text):
 
 def cffi_get(url, timeout=20):
     """Make a GET request using curl_cffi session (with impersonation if available)."""
-    if CFFI_IMPERSONATE:
-        return cffi_session.get(url, timeout=timeout)
-    else:
-        return cffi_session.get(url, timeout=timeout)
+    return checked_response(cffi_session.get(url, timeout=timeout))
 
 
 def cffi_post(url, headers=None, timeout=20):
-    """Make a POST request using curl_cffi session (with impersonation if available)."""
-    if CFFI_IMPERSONATE:
-        return cffi_session.post(url, headers=headers, timeout=timeout)
-    else:
-        return cffi_session.post(url, headers=headers, timeout=timeout)
+    return checked_response(cffi_session.post(url, headers=headers, timeout=timeout))
+
+
+def sakura_response(url):
+    response = checked_response(requests.get(url, timeout=30))
+    response.raise_for_status()
+    return response
 
 
 def _antibrow_get_page_html(url, wait_for_selector=None, timeout=30):
-    """Navigate to a URL using the shared antibrow browser and return the page HTML.
-    
-    This bypasses Cloudflare because antibrow runs a real Chromium with 
-    kernel-level fingerprint spoofing — no JS patches that CF can detect.
-    
-    Args:
-        url: The URL to navigate to.
-        wait_for_selector: Optional CSS selector to wait for before extracting HTML.
-        timeout: Navigation timeout in seconds.
-    
-    Returns:
-        (html_text, page) tuple, or (None, None) on failure.
-    """
+    """Load a page and reject challenge responses before extracting content."""
     browser = _get_antibrow_browser()
     if browser is None:
         return None, None
     
+    page = browser.new_page()
     try:
-        page = browser.new_page()
-        
-        # Navigate with timeout
-        page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
-        
-        # Wait for Cloudflare challenge to resolve (if present)
-        # antibrow's real fingerprint means CF usually passes immediately,
-        # but if an interactive Turnstile checkbox is shown on datacenter IPs, we click it.
-        for attempt in range(25):
-            title = page.title()
-            if 'Just a moment' not in title and 'Checking' not in title:
-                break
-            print(f"  [antibrow] Cloudflare challenge detected (attempt {attempt+1}/25)...")
-            
-            # Attempt clicking Turnstile checkbox if present
-            if attempt >= 1:
-                try:
-                    for frame in page.frames:
-                        if "cloudflare" in frame.url or "turnstile" in frame.url:
-                            for sel in ['input[type="checkbox"]', '.ctp-checkbox-label', '#challenge-stage']:
-                                el = frame.locator(sel)
-                                if el.count() > 0:
-                                    box = el.first.bounding_box()
-                                    if box:
-                                        print(f"  [antibrow] Clicking Turnstile element ({sel})...")
-                                        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, steps=5)
-                                        page.mouse.down()
-                                        time.sleep(0.1)
-                                        page.mouse.up()
-                                        break
-                    cf_iframe = page.locator('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]')
-                    if cf_iframe.count() > 0:
-                        box = cf_iframe.first.bounding_box()
-                        if box and box["width"] > 0:
-                            print("  [antibrow] Clicking Turnstile iframe area...")
-                            page.mouse.move(box["x"] + 30, box["y"] + box["height"] / 2, steps=5)
-                            page.mouse.down()
-                            time.sleep(0.1)
-                            page.mouse.up()
-                except Exception:
-                    pass
+        response = page.goto(url, timeout=timeout * 1000, wait_until="domcontentloaded")
+        marker = response.headers.get("cf-mitigated") if response else None
+        check_challenge(url, marker, page.content())
 
-            time.sleep(2)
-        
         # Wait for actual content if selector specified
         if wait_for_selector:
             try:
@@ -440,19 +403,22 @@ def _antibrow_get_page_html(url, wait_for_selector=None, timeout=30):
         time.sleep(random.uniform(0.5, 1.5))
         
         html = page.content()
+        check_challenge(url, None, html)
         return html, page
         
     except Exception as e:
+        page.close()
+        if isinstance(e, CloudflareChallenge):
+            raise
         print(f"  [antibrow] Navigation error: {e}")
         return None, None
 
 
 def scrape_chapter(url):
-    """Scrape a single chapter. Strategy:
-    
-    1. Try curl_cffi first (fast, no browser overhead)
-    2. If Cloudflare blocks → use antibrow (anti-detect browser with real fingerprint)
-    """
+    if is_sakuranovel(url):
+        response = sakura_response(url)
+        return extract_blocks_from_html(response.text, str(response.url))
+
     base_delay = 2.0
     
     # --- Strategy 1: curl_cffi (fast path) ---
@@ -464,14 +430,6 @@ def scrape_chapter(url):
             r = cffi_get(url, timeout=20)
             
             if r.status_code == 200:
-                if 'Just a moment' in r.text:
-                    print(f"  [CFFI] Cloudflare challenge detected (attempt {attempt+1}/{MAX_CHAPTER_RETRIES})")
-                    if attempt < MAX_CHAPTER_RETRIES - 1:
-                        backoff = base_delay * (2 ** attempt) + random.uniform(1, 3)
-                        print(f"  [CFFI] Backing off {backoff:.1f}s...")
-                        time.sleep(backoff)
-                    continue
-                
                 if 'reading-content' not in r.text:
                     print(f"  [CFFI] No .reading-content found (attempt {attempt+1}/{MAX_CHAPTER_RETRIES})")
                     continue
@@ -489,13 +447,15 @@ def scrape_chapter(url):
                     backoff = base_delay * (2 ** attempt) + random.uniform(1, 3)
                     time.sleep(backoff)
                     
+        except CloudflareChallenge:
+            raise
         except Exception as e:
             print(f"  [CFFI] Error: {e} (attempt {attempt+1}/{MAX_CHAPTER_RETRIES})")
             if attempt < MAX_CHAPTER_RETRIES - 1:
                 backoff = base_delay * (2 ** attempt) + random.uniform(1, 3)
                 time.sleep(backoff)
     
-    # --- Strategy 2: antibrow (anti-detect browser for CF bypass) ---
+    # Try rendering the chapter if the HTTP response did not yield content.
     if ANTIBROW_AVAILABLE:
         print(f"  [antibrow] curl_cffi failed, using anti-detect browser for: {url}")
         
@@ -512,9 +472,6 @@ def scrape_chapter(url):
                                 return blocks
                             else:
                                 print(f"  [antibrow] Empty blocks after parsing (attempt {attempt+1})")
-                        elif html and 'Just a moment' in html:
-                            print(f"  [antibrow] CF challenge still present (attempt {attempt+1})")
-                            time.sleep(5)  # Wait longer for challenge resolution
                         else:
                             print(f"  [antibrow] No .reading-content in page (attempt {attempt+1})")
                     finally:
@@ -528,6 +485,8 @@ def scrape_chapter(url):
                 if attempt < 1:
                     time.sleep(random.uniform(2, 4))
                     
+            except CloudflareChallenge:
+                raise
             except Exception as e:
                 print(f"  [antibrow] Error: {e} (attempt {attempt+1})")
                 if attempt < 1:
@@ -536,31 +495,28 @@ def scrape_chapter(url):
     return []
 
 
-def db_writer():
+def db_writer(insert_queue):
     conn = db_pool.getconn()
     cur = conn.cursor()
 
     buffer = []
-
-    while True:
-        item = insert_queue.get()
-
-        if item is None:
-            break
-
-        buffer.append(item)
-
-        if len(buffer) >= BATCH_SIZE:
-            flush_batch(cur, buffer)
-            conn.commit()
-            buffer.clear()
-
-    if buffer:
-        flush_batch(cur, buffer)
-        conn.commit()
-
-    cur.close()
-    db_pool.putconn(conn)
+    try:
+        while True:
+            item = insert_queue.get()
+            if item is not None:
+                buffer.append(item)
+            if buffer and (item is None or len(buffer) >= BATCH_SIZE):
+                flush_batch(cur, buffer)
+                conn.commit()
+                with stats_lock:
+                    stats['db_saved'] += len(buffer)
+                    stats['scraped'] += len(buffer)
+                buffer.clear()
+            if item is None:
+                break
+    finally:
+        cur.close()
+        db_pool.putconn(conn)
 
 
 def flush_batch(cur, batch):
@@ -577,6 +533,7 @@ def flush_batch(cur, batch):
                 pos
             ))
     if all_rows:
+        cur.execute("DELETE FROM public.contents WHERE chapter_id = ANY(%s::uuid[])", (chapter_ids,))
         cur.executemany(
             "INSERT INTO public.contents(chapter_id, type, content, image_url, position) VALUES(%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
             all_rows
@@ -587,7 +544,7 @@ def flush_batch(cur, batch):
         )
 
 
-def worker(q, novel_id):
+def worker(q, novel_id, insert_queue, challenged):
     conn = db_pool.getconn()
     cur = conn.cursor()
 
@@ -596,9 +553,9 @@ def worker(q, novel_id):
     if storage_full:
         print("WARNING: Storage is near capacity. New content will be saved to database instead.")
 
-    while True:
+    while not challenged.is_set():
         try:
-            idx, ch = q.get(timeout=3)
+            idx, ch = q.get_nowait()
         except queue.Empty:
             break
 
@@ -637,20 +594,14 @@ def worker(q, novel_id):
                         stats['scraped'] += 1
                     print(f"SUCCESS (STORAGE): [{idx}] {ch['title']} ({len(blocks)} blocks)")
                 else:
-                    # Storage unavailable/full — save to DB instead
-                    cur.execute("DELETE FROM public.contents WHERE chapter_id = %s", (cid,))
-                    conn.commit()
                     insert_queue.put((cid, blocks))
-                    with stats_lock:
-                        stats['db_saved'] += 1
-                        stats['scraped'] += 1
-                    print(f"SUCCESS (DB): [{idx}] {ch['title']} ({len(blocks)} blocks)")
             else:
-                with stats_lock:
-                    stats['skipped'] += 1
-                print(f"SKIPPING: [{idx}] {ch['title']} - No content found after all attempts")
+                raise ValueError("No chapter content found")
 
         except Exception as e:
+            if isinstance(e, CloudflareChallenge):
+                challenged.set()
+            conn.rollback()
             with stats_lock:
                 stats['failed'] += 1
             print(f"FAILED on {ch['title']}: {e}")
@@ -663,6 +614,9 @@ def worker(q, novel_id):
 
 def get_chapters(novel_url):
     novel_url = novel_url.strip()
+    if is_sakuranovel(novel_url):
+        response = sakura_response(novel_url)
+        return sakuranovel_series(response.text, str(response.url))
     
     # --- Strategy 1: curl_cffi with TLS browser impersonation + retries ---
     max_cffi_retries = 4
@@ -684,12 +638,14 @@ def get_chapters(novel_url):
                     if warm_r.status_code == 200:
                         print(f"  [CFFI] Session warmed up (homepage {warm_r.status_code}, cookies: {len(cffi_session.cookies)})")
                     time.sleep(random.uniform(1.0, 2.5))
+                except CloudflareChallenge:
+                    raise
                 except Exception:
                     pass
             
             r_main = cffi_get(novel_url, timeout=30)
             
-            if r_main.status_code == 200 and 'Just a moment' not in r_main.text:
+            if r_main.status_code == 200:
                 canonical_url = str(r_main.url)
                 html_text = r_main.text
                 
@@ -744,22 +700,23 @@ def get_chapters(novel_url):
                 print(f"  [CFFI] Got 200 but no chapters found in HTML (attempt {attempt+1})")
             else:
                 status = r_main.status_code
-                has_cf = 'Just a moment' in r_main.text
-                print(f"  [CFFI] Novel page failed: HTTP {status}, Cloudflare={has_cf} (attempt {attempt+1})")
-            
+                print(f"  [CFFI] Novel page failed: HTTP {status} (attempt {attempt+1})")
+
             # Backoff before retry
             if attempt < max_cffi_retries - 1:
                 backoff = base_delay * (2 ** attempt) + random.uniform(2, 5)
                 print(f"  [CFFI] Backing off {backoff:.1f}s before retry...")
                 time.sleep(backoff)
                 
+        except CloudflareChallenge:
+            raise
         except Exception as e:
             print(f"  [CFFI] get_chapters error: {type(e).__name__}: {e} (attempt {attempt+1})")
             if attempt < max_cffi_retries - 1:
                 backoff = base_delay * (2 ** attempt) + random.uniform(2, 5)
                 time.sleep(backoff)
 
-    # --- Strategy 2: antibrow (anti-detect browser for CF bypass) ---
+    # Try rendering the series if the HTTP response did not yield chapters.
     if ANTIBROW_AVAILABLE:
         print("[get_chapters] Falling back to antibrow (anti-detect browser)...")
         
@@ -768,11 +725,6 @@ def get_chapters(novel_url):
             
             if page is not None and html:
                 try:
-                    # Check if CF challenge was bypassed
-                    if 'Just a moment' in html:
-                        print("  [antibrow] Cloudflare challenge still present after wait.")
-                        raise Exception("CF challenge not resolved")
-                    
                     # Run the same extraction via Playwright JS in the real browser
                     script = """
                         async () => {
@@ -815,6 +767,7 @@ def get_chapters(novel_url):
                                     method: 'POST',
                                     headers: { 'X-Requested-With': 'XMLHttpRequest' }
                                 });
+                                if (resp.headers.get('cf-mitigated') === 'challenge') return {challengeUrl: ajaxUrl};
                                 if (resp.status === 200) {
                                     let html = await resp.text();
                                     let parser = new DOMParser();
@@ -867,6 +820,8 @@ def get_chapters(novel_url):
                         }
                     """
                     extracted = page.evaluate(script)
+                    if extracted and extracted.get("challengeUrl"):
+                        raise CloudflareChallenge(f"Cloudflare challenge at {extracted['challengeUrl']}")
                     
                     if not extracted:
                         raise Exception("Failed to execute extraction script in browser")
@@ -892,6 +847,8 @@ def get_chapters(novel_url):
             else:
                 raise Exception("antibrow failed to load page")
                 
+        except CloudflareChallenge:
+            raise
         except Exception as e:
             print(f"  [antibrow] get_chapters error: {e}")
     
@@ -919,22 +876,7 @@ def get_chapters(novel_url):
         print(f"Navigating to novel page...")
         page.get(novel_url, retry=2, interval=3)
         
-        # Wait for CF challenge to resolve (check title)
-        for _ in range(25):
-            title = page.title
-            if 'Just a moment' not in title and 'Checking' not in title:
-                break
-            print("  [DrissionPage] Cloudflare challenge detected, waiting...")
-            time.sleep(2)
-            
-        # Verify content
-        title = page.title
-        if 'Just a moment' in title or 'Checking' in title:
-            print(f"  [DrissionPage] Cloudflare challenge not resolved in time.")
-        elif page.ele('.post-title', timeout=5) or page.ele('.wp-manga-chapter', timeout=2):
-            print(f"  [DrissionPage] Cloudflare challenge resolved!")
-        else:
-            print(f"  [DrissionPage] Page loaded, attempting extraction...")
+        check_challenge(novel_url, None, page.html)
 
         # Run extraction JS script (must use return keyword for DrissionPage run_js)
         script = """
@@ -963,6 +905,7 @@ def get_chapters(novel_url):
                     xhr.open('POST', ajaxUrl, false);
                     xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
                     xhr.send();
+                    if (xhr.getResponseHeader('cf-mitigated') === 'challenge') return {challengeUrl: ajaxUrl};
                     if (xhr.status === 200) {
                         var parser = new DOMParser();
                         var doc = parser.parseFromString(xhr.responseText, 'text/html');
@@ -1014,6 +957,8 @@ def get_chapters(novel_url):
             })()
         """
         extracted = page.run_js(script)
+        if extracted and extracted.get("challengeUrl"):
+            raise CloudflareChallenge(f"Cloudflare challenge at {extracted['challengeUrl']}")
         
         if not extracted:
             raise Exception("Failed to execute extraction script in browser")
@@ -1068,13 +1013,18 @@ def run(target_url=None):
         db_pool.putconn(conn)
         
         print(f"Found {len(urls)} novels to process. Mode: {mode_str}")
+        if not urls:
+            raise RuntimeError("No novels to scrape")
+        failures = 0
         for u in urls:
             try:
                 print(f"\n--- Processing: {u} ---")
                 run_single_novel(u, force=is_force)
             except Exception as e:
-                print(f"SKIPPING NOVEL {u} due to error: {e}")
-                continue
+                failures += 1
+                print(f"FAILED NOVEL {u}: {e}")
+        if failures:
+            raise RuntimeError(f"{failures} of {len(urls)} novels failed")
     else:
         is_force = target_url.startswith("FORCE:")
         clean_url = target_url.replace("FORCE:", "").strip()
@@ -1082,12 +1032,12 @@ def run(target_url=None):
         print(f"Scraping single novel: {clean_url} [{mode_str}]")
         run_single_novel(clean_url, force=is_force)
     
-    # Clean up antibrow browser at the end
-    _close_antibrow_browser()
 
 
 def run_single_novel(novel_url, force=False):
     title, cover_url, cover_base64, chapters = get_chapters(novel_url)
+    if not chapters:
+        raise ValueError(f"Empty chapter list at {novel_url}")
     print(f"Found novel: {title} with {len(chapters)} chapters. Cover: {cover_url}")
 
     conn = db_pool.getconn()
@@ -1127,8 +1077,6 @@ def run_single_novel(novel_url, force=False):
 
     if force:
         print(f"FORCING RE-SCRAPE: Overwriting contents for novel {title}.")
-        cur.execute("UPDATE public.chapters SET is_scraped = false WHERE novel_id = %s", (novel_id,))
-        conn.commit()
         completed_indices = set()
     else:
         # Check which chapters already have content in DB or Storage
@@ -1163,26 +1111,19 @@ def run_single_novel(novel_url, force=False):
         stats['storage_saved'] = 0
         stats['db_saved'] = 0
         stats['failed'] = 0
-        stats['skipped'] = 0
 
     print(f"Adding {tasks_added} new chapters to the queue.")
 
-    writer_thread = threading.Thread(target=db_writer, daemon=True)
-    writer_thread.start()
-
-    threads = []
-    for _ in range(WORKERS):
-        t = threading.Thread(target=worker, args=(q, novel_id))
-        t.start()
-        threads.append(t)
-
-    for t in threads:
-        t.join()
-
-    insert_queue.put(None)
-    
-    # Wait for db_writer to finish
-    writer_thread.join()
+    insert_queue = queue.Queue()
+    challenged = threading.Event()
+    with ThreadPoolExecutor(max_workers=WORKERS + 1) as executor:
+        writer = executor.submit(db_writer, insert_queue)
+        workers = [executor.submit(worker, q, novel_id, insert_queue, challenged) for _ in range(WORKERS)]
+        wait(workers)
+        insert_queue.put(None)
+        writer.result()
+        for future in workers:
+            future.result()
 
     # Print summary
     with stats_lock:
@@ -1190,10 +1131,14 @@ def run_single_novel(novel_url, force=False):
         print(f"  Scraped:  {stats['scraped']}")
         print(f"  Storage:  {stats['storage_saved']}")
         print(f"  Database: {stats['db_saved']}")
-        print(f"  Skipped:  {stats['skipped']}")
         print(f"  Failed:   {stats['failed']}")
+    if stats['failed'] or stats['scraped'] != tasks_added:
+        raise RuntimeError(f"{title}: saved {stats['scraped']} of {tasks_added} requested chapters")
     print(f"DONE for {title}\n")
 
 
 if __name__ == "__main__":
-    run()
+    try:
+        run()
+    finally:
+        _close_antibrow_browser()

@@ -234,7 +234,7 @@ export default function Admin() {
                     Add New Novel
                 </h1>
                 <p className="text-black/70 dark:text-white/70 mb-8">
-                    Enter the URL of the light novel from meionovels.com to add
+                    Enter a series URL from Meionovels or SakuraNovel to add
                     it to your library and trigger the scraper.
                 </p>
 
