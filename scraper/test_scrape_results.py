@@ -35,6 +35,44 @@ def response(html, status=200, headers=None):
 
 
 class SourceTests(unittest.TestCase):
+    def test_meionovels_catalogue_and_reader(self):
+        url = "https://meionovels.com/novel/loop-7/"
+        html = """
+        <main id="konten"><img alt="Cover Loop 7" src="/cover.jpg"><h1>Loop 7</h1>
+        <section id="daftar-chapter">
+          <h3><button aria-controls="vol-1">Volume 1 <span>1 chapter</span></button></h3>
+          <div id="vol-1"><a id="ch-11" href="v1/c1/"><span>Chapter 1</span>
+            <time>Yesterday</time></a></div>
+          <h3><button aria-controls="vol-2">Volume 2 <span>1 chapter</span></button></h3>
+          <div id="vol-2" hidden><a id="ch-22" href="v2/c1/">Chapter 1</a></div>
+        </section></main>"""
+        result = response(html)
+        result.url = url
+        with patch.object(main.requests, "get", return_value=result) as get:
+            title, cover, _, chapters = main.get_chapters(url + "?urut=desc#daftar-chapter")
+            get.assert_called_once_with(url, timeout=30)
+        self.assertEqual((title, cover), ("Loop 7", "https://meionovels.com/cover.jpg"))
+        self.assertEqual(chapters, [
+            {"url": url + "v1/c1/", "title": "Volume 1 · Chapter 1"},
+            {"url": url + "v2/c1/", "title": "Volume 2 · Chapter 1"},
+        ])
+        result = response('<article><div class="reader-inner"><p>Isi cerita.</p><img src="/p.jpg"></div>'
+                          '</article><p>Komentar</p>')
+        result.url = chapters[0]["url"]
+        with patch.object(main.requests, "get", return_value=result):
+            blocks = main.scrape_chapter(result.url)
+        self.assertEqual(blocks, [{"type": "title", "content": "Isi cerita."},
+                                 {"type": "image", "src": "https://meionovels.com/p.jpg"}])
+
+    def test_meionovels_refuses_block_page(self):
+        url = "https://meionovels.com/novel/loop-7/"
+        result = response('<div id="cf-error-details">Blocked</div>', 403, {"Server": "cloudflare"})
+        result.url = url
+        with patch.object(main.requests, "get", return_value=result) as get:
+            with self.assertRaisesRegex(main.CloudflareChallenge, "HTTP 403"):
+                main.get_chapters(url)
+            get.assert_called_once()
+
     def test_sakura_series_and_chapter(self):
         with patch.object(main.requests, "get", return_value=response(INDEX)):
             title, cover, _, chapters = main.get_chapters(SERIES)

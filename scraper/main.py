@@ -6,7 +6,7 @@ import queue
 import random
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 import requests
 from html import unescape as html_unescape
 
@@ -20,7 +20,10 @@ except ImportError:
 
 import psycopg2
 from psycopg2 import pool
-from utils.source_pages import CloudflareChallenge, check_challenge, checked_response, is_sakuranovel, sakuranovel_series
+from utils.source_pages import (
+    CloudflareChallenge, check_challenge, checked_response,
+    is_meionovels, is_sakuranovel, meionovels_series, sakuranovel_series,
+)
 from utils.storage import SupabaseStorage
 
 # --- curl_cffi setup (fast fallback when no CF challenge) ---
@@ -297,11 +300,13 @@ def smart_split(blocks):
     return result
 
 
-def extract_blocks_from_html(html_text, sakura_url=None):
+def extract_blocks_from_html(html_text, page_url=None):
     """Parse the chapter body into ordered text and illustration blocks."""
     from bs4 import BeautifulSoup, Comment
     soup = BeautifulSoup(html_text, 'html.parser')
-    if sakura_url:
+    if page_url and is_meionovels(page_url):
+        container = soup.select_one("article .reader-inner")
+    elif page_url and is_sakuranovel(page_url):
         container = soup.select_one(".entry-content")
         if container:
             for item in container.select("nav, .entry-pagination, .reader-settings, ins, form, button"):
@@ -324,7 +329,7 @@ def extract_blocks_from_html(html_text, sakura_url=None):
         if getattr(node, 'name', None) == 'img':
             src = node.get('data-src') or node.get('data-lazy-src') or node.get('src')
             if src and 'base64' not in src:
-                blocks.append({'type': 'image', 'src': urljoin(sakura_url, src) if sakura_url else src})
+                blocks.append({'type': 'image', 'src': urljoin(page_url, src) if page_url else src})
             return
             
         if getattr(node, 'name', None) in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
@@ -374,7 +379,7 @@ def cffi_post(url, headers=None, timeout=20):
     return checked_response(cffi_session.post(url, headers=headers, timeout=timeout))
 
 
-def sakura_response(url):
+def source_response(url):
     response = checked_response(requests.get(url, timeout=30))
     response.raise_for_status()
     return response
@@ -415,8 +420,8 @@ def _antibrow_get_page_html(url, wait_for_selector=None, timeout=30):
 
 
 def scrape_chapter(url):
-    if is_sakuranovel(url):
-        response = sakura_response(url)
+    if is_sakuranovel(url) or is_meionovels(url):
+        response = source_response(url)
         return extract_blocks_from_html(response.text, str(response.url))
 
     base_delay = 2.0
@@ -614,8 +619,13 @@ def worker(q, novel_id, insert_queue, challenged):
 
 def get_chapters(novel_url):
     novel_url = novel_url.strip()
+    if is_meionovels(novel_url):
+        # Use the full catalogue in default reading order, even for a search or sort URL.
+        series_url = urlsplit(novel_url)._replace(query="", fragment="").geturl()
+        response = source_response(series_url)
+        return meionovels_series(response.text, str(response.url))
     if is_sakuranovel(novel_url):
-        response = sakura_response(novel_url)
+        response = source_response(novel_url)
         return sakuranovel_series(response.text, str(response.url))
     
     # --- Strategy 1: curl_cffi with TLS browser impersonation + retries ---
